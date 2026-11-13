@@ -1,10 +1,10 @@
 using AnyMOD, Gurobi
-using DataFrames, CSV, Flux, Random, Plots, Statistics, Dates, Interpolations, LinearAlgebra
-using Clustering, Distances, MultivariateStats, Serialization, StatsBase, Suppressor, FFTW
+using DataFrames, CSV, Random, Plots, Statistics, Dates, LinearAlgebra
+using Clustering, Distances, MultivariateStats, Parquet2
 import AnyMOD.getAncestors, AnyMOD.lookupTupleTree, AnyMOD.lookupString, AnyMOD.addLossesExc
 
 include("code/objects.jl")
-include("code/diffusionModel.jl")
+include("code/forecastData.jl")
 include("code/energyModel.jl")
 include("code/rollingHorizon.jl")
 include("code/scenarioTree.jl")
@@ -21,7 +21,7 @@ par_df = CSV.read("settings_mainScript.csv", DataFrame)
 # planning
 global plan_str = string(par_df[id_int,:planStr])
 global eeShare = string(par_df[id_int,:eeShare])
-global reRun = par_df[id_int,:reRun]
+global reRun = false
 global grid = "ntc"
 
 # dispatch
@@ -34,49 +34,42 @@ global setups_dic = Dict(:stoch => ((60,8),(60,7),(60,6),(60,5),(60,4),(60,3),),
 global lvlMax_int = max(maximum(setups_dic[:det]), maximum(s[2] for s in setups_dic[:stoch]))
 global pfStDir_str = "intermediate/storage_pf_" * plan_str
 
-# forecast error
-global T_int = par_df[id_int,:accuracy]
-global p_fl  = 0.95
+# regions and node dimensions, node data is region-major in this region order
+global reg_arr         = ["DE", "CH", "FR"]
+global numReg_int      = length(reg_arr)
+global daysPerNode_int = dCnt # number of calendar days spanned by one forecast/dispatch node
+global dataDim_int     = daysPerNode_int * 24 # number of hours per node
 
-# performance
-global dimSteps = 0.025
-global numFrc = 5
+# cap on distinct scenario-tree structures (bounds dispatch model count), cache is shared by the threaded forecast loop
+global maxStochStruct_int   = 150
+global stochStructCache_dic = Dict{Tuple{Int,Int}, Vector{Vector{Tuple{Int,Int}}}}()
+global stochStructLock      = ReentrantLock()
+
+mkpath("results")
 
 # ! prepare dispatch
 if reRun
     runPlanning()
 end
 
-preparations()
+# ! read forecast data
 
-# one diffusion model per planning case, so runs that only differ in forecast accuracy share the same generator
-if "diffusion_" * plan_str * ".mod" in readdir("intermediate/diffusion")
-    global dif_mod = deserialize("intermediate/diffusion/diffusion_" * plan_str * ".mod")
-else
-    global dif_mod = trainDiffusion()
-    serialize("intermediate/diffusion/diffusion_" * plan_str * ".mod", dif_mod)
-end
+# perfect foresight data from realized time-series
+global start_date = Date(2010, 1, 1)
+global pfData_arr = readPfRealized("tsData/realized", start_date)
 
-# ! generate forecasts data
-
-# history for starting, uses mean to prevent bias
-hisMats_arr = [vec(data_mat[(i+1)*8760-contDim_int+1:(i+1)*8760, :]) for i in 0:length(y_arr)-1]
-global his_arr = Float32.(mean(hcat(hisMats_arr...), dims=2)[:, 1])
-
-# generate perfect foresight data and validate
-global pfData_arr
-pfData_arr, ~, ~ = compilePfForecast();
-pfValidation(pfData_arr, run_str);
-
-# build deterministic and stochastic forecasts for rolling horizonr
+# build deterministic and stochastic forecasts for rolling horizon
 frcNodes_int = length(pfData_arr) - lvlMax_int
+
+# ensemble forecasts per node, latest forecast issued on or before the node's first day
+nodeDate_arr = [shiftDate(start_date, (i - 1) * daysPerNode_int) for i in 1:frcNodes_int]
+nodeFrc_arr  = readEnsForecasts("tsData/forecasts", nodeDate_arr)
 
 global detData_arr   = Vector{Dict{Int, nodeData}}(undef, frcNodes_int)
 global stochData_dic = Dict(s => Vector{Dict{Int, nodeData}}(undef, frcNodes_int) for s in setups_dic[:stoch])
 global stochTree_dic = Dict(s => Vector{Vector{Tuple}}(undef, frcNodes_int) for s in setups_dic[:stoch])
-detErrNode_arr       = Vector{Vector{Tuple{Int,Int, Vector{Float32}, Vector{Float32}}}}(undef, frcNodes_int)
+sprSklNode_arr       = Vector{Vector{Tuple{Int,Int, Vector{Float32}, Vector{Float32}}}}(undef, frcNodes_int)
 
-his0_arr = copy(his_arr)
 blasThreads_int = BLAS.get_num_threads()
 Threads.nthreads() > 1 && BLAS.set_num_threads(1)
 
@@ -86,19 +79,20 @@ Threads.@threads for i in 1:frcNodes_int
     y = (cumDay_int - 1) ÷ 365 + 1
     println("node $(i) of $(frcNodes_int) $((d,y)) on thread $(Threads.threadid())")
 
-    # create forecasts based on the already-realized data for this node, deterministic and all stochastic setups together
-    det_nd, detErr_arr, stochRes_dic = compileForecasts(d, y, hisBeforeNode(his0_arr, i), pfData_arr[i], i)
+    # deterministic and all stochastic forecasts for this node from the ensemble forecasts, rooted at the realized node
+    det_nd, sprSkl_arr, stochRes_dic = compileEnsForecasts(d, i, pfData_arr[i], nodeDate_arr[i], nodeFrc_arr[i])
     detData_arr[i]    = det_nd
-    detErrNode_arr[i] = detErr_arr
+    sprSklNode_arr[i] = sprSkl_arr
     for s in setups_dic[:stoch]
         stochData_dic[s][i], stochTree_dic[s][i] = stochRes_dic[s]
     end
 end
 
 BLAS.set_num_threads(blasThreads_int)
-trackDetErr_arr = reduce(vcat, detErrNode_arr; init = Tuple{Int,Int, Vector{Float32}, Vector{Float32}}[])
+trackSprSkl_arr = reduce(vcat, sprSklNode_arr; init = Tuple{Int,Int, Vector{Float32}, Vector{Float32}}[])
 
-plotDetErr(trackDetErr_arr, run_str)
+# ensemble calibration check: spread vs error of the ensemble mean
+plotSpreadSkill(trackSprSkl_arr, size(nodeFrc_arr[1].data, 3), run_str)
 
 # ! deterministic simulation on pre-generated forecast data
 for l in setups_dic[:det]
@@ -170,7 +164,5 @@ for (n, l) in setups_dic[:stoch]
 end
 
 # ! perfect foresight simulation on pre-generated forecast data
-pfHorizon_int = (yRun * 365) ÷ daysPerNode_int
+pfHorizon_int = min((yRun * 365) ÷ daysPerNode_int, length(pfData_arr) - lvlMax_int)
 runPf(yRun, pfData_arr[1:pfHorizon_int], String(run_str))
-
-plotDetErr(trackDetErr_arr, run_str)

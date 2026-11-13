@@ -7,7 +7,6 @@ function runPlanning()
     for d in filter(x -> startswith(x, "storage_" * plan_str * "_"), readdir("intermediate"))
         rm("intermediate/" * d, recursive = true)
     end
-    if isfile("intermediate/diffusion/diffusion_" * plan_str * ".mod") rm("intermediate/diffusion/diffusion_" * plan_str * ".mod", recursive = true) end
     if isdir(pfStDir_str) rm(pfStDir_str, recursive = true) end
 
     # relevant directories
@@ -30,21 +29,9 @@ function runPlanning()
     sum_df = reportResults(:summary, anyM; rtnOpt = (:rawDf,:csv))
     reportResults(:cost, anyM)
 
-    # write total quantities to compute dayahead error    
     parDef_dic = defineParameter(anyM.options, anyM.report)
 
     mkdir("intermediate/capacity_" * plan_str)
-
-    # write relevant energy quantities for dayahead error computation
-    enQant_df =copy(sum_df)
-    enQant_df[!,:Te] = map(x -> anyM.sets[:Te].nodes[x].val, enQant_df[!,:Te])
-    enQant_df[!,:R] = map(x -> anyM.sets[:R].nodes[x].val, enQant_df[!,:R_dis])
-
-    enQant_df = filter(x -> x.Te in ("wind", "pv") || (x.variable in (:demand, :gen) && x.Te != "ccgt"), enQant_df)
-    enQant_df = combine(x -> (value = abs(sum(x.value)),), groupby(enQant_df, [:Te, :R]))
-
-    enQant_df[!,:Te] = map(x -> x == "none" ? "demand" : x, enQant_df[!,:Te])
-    CSV.write("intermediate/capacity_" * plan_str * "/energyQuant.csv", rename(enQant_df, :Te => :technology, :R => :region))
 
     # write results as a capacity fix
     for z in ["capaConv", "capaStIn", "capaStOut", "capaStSize"]
@@ -119,7 +106,7 @@ function createDispatch(treeDir_str::String, scr_dir::String, l_int::Int, name_s
     addScaFac!(anyM)
     varToScr_dic = createVarScrMap(anyM)
 
-    # one Gurobi environment reused per thread -- see the matching note in buildAbsPath
+    # one Gurobi environment reused per task
     env = get!(() -> Gurobi.Env(), task_local_storage(), :gurobiEnv)
     set_optimizer(anyM.optModel, () -> Gurobi.Optimizer(env))
     set_silent(anyM.optModel)
@@ -153,7 +140,7 @@ function runPf(yPfFrs_int::Int, pfData_arr::Vector{nodeData}, name_str::String)
     if grid == "ptdf" addPtdf!(anyM, "modelData/ptdf_3ctr.csv") end
     setObjective!(:cost, anyM)
 
-    # one Gurobi environment reused per thread -- see the matching note in buildAbsPath
+    # one Gurobi environment reused per task
     env = get!(() -> Gurobi.Env(), task_local_storage(), :gurobiEnv)
     set_optimizer(anyM.optModel, () -> Gurobi.Optimizer(env))
     set_silent(anyM.optModel)
@@ -175,23 +162,19 @@ function runPf(yPfFrs_int::Int, pfData_arr::Vector{nodeData}, name_str::String)
         end
     end
 
-    # map region id to region symbol
-    nodeToReg_dic = Dict{Int, Symbol}(id => Symbol(node.val) for (id, node) in anyM.sets[:R].nodes)
-    # set RHS of each energy balance constraint to actual residual demand
-    pfVec_arr = map(x -> x.data, pfData_arr)
-    pf_dic = Dict(x => pfVec_arr[x] for x in 1:length(pfVec_arr))
+    regIdx_dic = Dict(String(r) => k for (k, r) in enumerate(reg_arr))
+
+    # set RHS of each energy balance constraint to actual residual demand, node data is region-major in GW
     cns_df = anyM.parts.bal.cns[:enBalElectricity]
     cns_df[!, :day] = map(x -> nodeToDay_dic[getAncestors(x.Ts_dis, anyM.sets[:Ts], :int, tsLvl_int-1)[end]], eachrow(cns_df))
 
     resDm_fl = 0.0
     for s in groupby(cns_df, :day)
-        data_obj = pf_dic[cld(s.day[1], daysPerNode_int)]
+        data_vec = pfData_arr[cld(s.day[1], daysPerNode_int)].data
         # offset of this day within its node, taken from the absolute day so it stays in phase across year boundaries
         dayOff_int = (mod1(s.day[1], daysPerNode_int) - 1) * 24
-        data_df = stack(denormalize(data_obj, ext_dic, reg_arr, dataDim_int, numReg_int), Symbol.(reg_arr))
-        resDm_fl = resDm_fl + sum(data_df[!, :value]) / daysPerNode_int
-        data_dic = Dict{Tuple{Int, Symbol}, Float64}((row.hour, Symbol(row.variable)) => row.value for row in eachrow(data_df))
-        foreach(r -> set_normalized_rhs(r.cns, r.scaFac * data_dic[(dayOff_int + nodeToHour_dic[r.Ts_dis], nodeToReg_dic[r.R_dis])]), eachrow(s))
+        resDm_fl = resDm_fl + sum(data_vec) / daysPerNode_int
+        foreach(r -> set_normalized_rhs(r.cns, r.scaFac * data_vec[(regIdx_dic[anyM.sets[:R].nodes[r.R_dis].val] - 1) * dataDim_int + dayOff_int + nodeToHour_dic[r.Ts_dis]]), eachrow(s))
     end
     resDm_fl = resDm_fl / 1000 / yPfFrs_int
 

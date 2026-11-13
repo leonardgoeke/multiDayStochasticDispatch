@@ -2,5 +2,10 @@
 .claude/
 .vscode/
 
+# model outputs and input time-series data, kept local
+results/*
+!results/.gitkeep
+tsData/
+
 # exceeds GitHub's limit of 100 MB per file
 preprocessing/data/gridData/elec_s_1024_ec.nc
