@@ -1,10 +1,16 @@
-using AnyMOD, Gurobi
+# python environment of the synthetic generator (must be set before loading PythonCall)
+global synthPkgDir_str = abspath("pyDatsaGenerator")
+ENV["JULIA_CONDAPKG_BACKEND"] = "Null"
+ENV["JULIA_PYTHONCALL_EXE"]   = synthPkgDir_str * "/.venv/Scripts/python.exe"
+
+using AnyMOD, Gurobi, PythonCall
 using DataFrames, CSV, Random, Plots, Statistics, Dates, LinearAlgebra
-using Clustering, Distances, MultivariateStats, Parquet2
+using Clustering, Distances, MultivariateStats
 import AnyMOD.getAncestors, AnyMOD.lookupTupleTree, AnyMOD.lookupString, AnyMOD.addLossesExc
 
 include("code/objects.jl")
 include("code/forecastData.jl")
+include("code/synthData.jl")
 include("code/energyModel.jl")
 include("code/rollingHorizon.jl")
 include("code/scenarioTree.jl")
@@ -45,6 +51,11 @@ global maxStochStruct_int   = 150
 global stochStructCache_dic = Dict{Tuple{Int,Int}, Vector{Vector{Tuple{Int,Int}}}}()
 global stochStructLock      = ReentrantLock()
 
+# synthetic daily generator
+global synthMod_str   = "M1b" # M1b for sensitivity runs, W2 for scarcity stress
+global synthSeed_int  = 42
+global synthPrfYr_arr = collect(1982:2016) # historic years of hourly profiles, cycled over synthetic years
+
 mkpath("results")
 
 # ! prepare dispatch
@@ -52,18 +63,15 @@ if reRun
     runPlanning()
 end
 
-# ! read forecast data
+# ! create realized and forecast data with the synthetic generator
 
-# perfect foresight data from realized time-series
+# perfect foresight data and ensemble forecasts per node, latest forecast issued on or before the node's first day
 global start_date = Date(2010, 1, 1)
-global pfData_arr = readPfRealized("tsData/realized", start_date)
+global pfData_arr, nodeFrc_arr = readSynthData(start_date)
 
 # build deterministic and stochastic forecasts for rolling horizon
 frcNodes_int = length(pfData_arr) - lvlMax_int
-
-# ensemble forecasts per node, latest forecast issued on or before the node's first day
 nodeDate_arr = [shiftDate(start_date, (i - 1) * daysPerNode_int) for i in 1:frcNodes_int]
-nodeFrc_arr  = readEnsForecasts("tsData/forecasts", nodeDate_arr)
 
 global detData_arr   = Vector{Dict{Int, nodeData}}(undef, frcNodes_int)
 global stochData_dic = Dict(s => Vector{Dict{Int, nodeData}}(undef, frcNodes_int) for s in setups_dic[:stoch])

@@ -52,7 +52,7 @@ function runPlanning()
             append!(allCns_df, select(cns_df, Not([:cns])))
             # write levels
             var_df = anyM.parts.tech[tSym].var[:stLvl]
-            var_df[!,:value] = map(x -> -1 * value(x), var_df[!,:var])
+            var_df[!,:value] = map(x -> value(x), var_df[!,:var]) # WARNING: positive levels, requires newest AnyMOD version (see warning in mainScript.jl)
             append!(allVar_df, select(var_df, Not([:var])))
         end
     end
@@ -70,7 +70,8 @@ function runPlanning()
     # write starting levels for storage
     select!(allVar_df, [:Ts_dis, :R_dis, :Te, :value])
     minTs_int = minimum(allVar_df[!,:Ts_dis])
-    allVar_df = combine(x -> (value = sum(x.value)/length(x.value),), groupby(filter(x -> x.Ts_dis == minTs_int, allVar_df), [:R_dis, :Te]))
+    # arbitrary small storage level instead of zero, since updateStLvlStart! rescales by the previous level
+    allVar_df = combine(x -> (value = max(1e-6, sum(x.value)/length(x.value)),), groupby(filter(x -> x.Ts_dis == minTs_int, allVar_df), [:R_dis, :Te]))
     writeParameterFile!(anyM, allVar_df, :stLvlStart, parDef_dic[:stLvlStart], "intermediate/storage_" * plan_str * "/par_stLvlStart")
     writeParameterFile!(anyM, allVar_df, :stLvlStart, parDef_dic[:stLvlStart], pfStDir_str * "/par_stLvlStart")
 

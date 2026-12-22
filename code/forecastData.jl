@@ -1,4 +1,4 @@
-# ! realized and forecasted residual demand
+# ! scenario trees from realized and forecasted residual demand (data is created in synthData.jl)
 # node data is in GW and region-major: all hours of the node for the first region of reg_arr, then the next region, ...
 
 # advance a date by n days on the 365-day model calendar, skipping leap days
@@ -9,90 +9,6 @@ function shiftDate(date::Date, n_int::Int)
         (month(dt) == 2 && day(dt) == 29) && (dt += Day(1))
     end
     return dt
-end
-
-# build perfect foresight nodes from a folder of realized parquet files (one file per forecast init, each repeating the realized values of the following weeks)
-function readPfRealized(dir_str::String, start_date::Date; var_str::String = "residual_load_mw")
-
-    regStr_arr   = String.(reg_arr)
-    numNodes_int = (yRun * 365) ÷ daysPerNode_int + lvlMax_int
-
-    # stack relevant variable and regions across all files
-    real_df = DataFrame(valid_time = DateTime[], country = String[], value = Float64[])
-    for f in sort(filter(x -> endswith(x, ".parquet"), readdir(dir_str)))
-        f_df = DataFrame(Parquet2.Dataset(joinpath(dir_str, f)); copycols = true)
-        filter!([:variable, :country] => (v, c) -> v == var_str && c in regStr_arr, f_df)
-        append!(real_df, select(f_df, :valid_time => ByRow(DateTime) => :valid_time, :country => ByRow(String) => :country, :value => ByRow(Float64) => :value))
-    end
-
-    # files overlap in valid time and repeat identical realized values, keep one entry each
-    agg_df = unique(real_df, [:valid_time, :country])
-
-    # model calendar has 365 days, drop leap days and everything before start
-    filter!(x -> x.valid_time >= DateTime(start_date) && !(month(x.valid_time) == 2 && day(x.valid_time) == 29), agg_df)
-    sort!(agg_df, [:country, :valid_time])
-    reg_dic = Dict(r => filter(x -> x.country == r, agg_df) for r in regStr_arr)
-
-    # check alignment and hourly continuity, truncate at first gap
-    t_arr = reg_dic[regStr_arr[1]].valid_time
-    all(reg_dic[r].valid_time == t_arr for r in regStr_arr) || error("realized data not aligned across regions")
-    (!isempty(t_arr) && t_arr[1] == DateTime(start_date)) || error("realized data does not cover start date $(start_date)")
-    isStep(i) = t_arr[i + 1] - t_arr[i] == Hour(1) || (month(t_arr[i]) == 2 && day(t_arr[i]) == 28 && t_arr[i + 1] - t_arr[i] == Hour(25))
-    brk_int = findfirst(i -> !isStep(i), 1:length(t_arr) - 1)
-    contHours_int = isnothing(brk_int) ? length(t_arr) : brk_int
-
-    availNodes_int = contHours_int ÷ dataDim_int
-    if availNodes_int < numNodes_int
-        @warn "realized data covers only $(availNodes_int) of $(numNodes_int) required nodes ($(round(availNodes_int * daysPerNode_int / 365, digits = 2)) years from $(start_date))"
-    end
-    useNodes_int = min(availNodes_int, numNodes_int)
-
-    # MW to GW
-    val_dic = Dict(r => Float32.(reg_dic[r].value[1:useNodes_int * dataDim_int] ./ 1000) for r in regStr_arr)
-
-    # single chain of nodes, each node's ancestor is the previous one
-    pfNode_arr = nodeData[]
-    for i in 1:useNodes_int
-        rng = (i - 1) * dataDim_int + 1 : i * dataDim_int
-        push!(pfNode_arr, nodeData(i, i, i - 1, vcat([val_dic[r][rng] for r in regStr_arr]...), 1.0))
-    end
-
-    return pfNode_arr
-end
-
-# read the ensemble forecasts needed for the given node start dates; each node uses the latest forecast issued on or before its first day
-# returns one (start, data) tuple per node, data is in GW and indexed [hour since start, region, path], one path per ensemble member and hourly profile
-function readEnsForecasts(dir_str::String, nodeDate_arr::Vector{Date}; var_str::String = "residual_load_mw")
-
-    regStr_arr = String.(reg_arr)
-    regIdx_dic = Dict(r => k for (k, r) in enumerate(regStr_arr))
-    init_arr   = sort([Date(replace(f, ".parquet" => "")) for f in readdir(dir_str) if endswith(f, ".parquet")])
-
-    nodeInit_arr = map(nodeDate_arr) do dt
-        idx_int = findlast(<=(dt), init_arr)
-        isnothing(idx_int) && error("no forecast issued on or before $(dt)")
-        init_arr[idx_int]
-    end
-
-    frc_dic = Dict{Date, NamedTuple{(:start, :data), Tuple{DateTime, Array{Float32, 3}}}}()
-    for init in unique(nodeInit_arr)
-        f_df = DataFrame(Parquet2.Dataset(joinpath(dir_str, string(init) * ".parquet")); copycols = true)
-        filter!([:variable, :country] => (v, c) -> v == var_str && c in regStr_arr, f_df)
-
-        vt_arr      = DateTime.(f_df.valid_time)
-        start_dt    = minimum(vt_arr)
-        hour_arr    = Dates.value.(vt_arr .- start_dt) .÷ 3_600_000 .+ 1
-        path_arr    = collect(zip(Int.(f_df.ensemble_member), String.(f_df.method)))
-        pathIdx_dic = Dict(x => n for (n, x) in enumerate(sort(unique(path_arr))))
-
-        data_arr = fill(NaN32, maximum(hour_arr), numReg_int, length(pathIdx_dic))
-        for (n, c) in enumerate(f_df.country)
-            data_arr[hour_arr[n], regIdx_dic[String(c)], pathIdx_dic[path_arr[n]]] = Float32(f_df.value[n] / 1000)
-        end
-        frc_dic[init] = (start = start_dt, data = data_arr)
-    end
-
-    return [frc_dic[x] for x in nodeInit_arr]
 end
 
 # node data of forecast path p for tree level l of the node starting at nodeDate

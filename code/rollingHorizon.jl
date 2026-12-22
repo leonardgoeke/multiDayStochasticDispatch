@@ -53,9 +53,11 @@ function updateScrProb!(dis_mod::anyModel, node_dic::Dict{Int, nodeData}, varToS
 end
 
 # update initial storage levels for the next iteration based on the previous iteration's realized end-of-day levels
+# WARNING: levels are positive, requires newest AnyMOD version (see warning in mainScript.jl)
+# rescaling the rhs by the ratio of new and old level is only exact without storage inflow (stInflow) in the first time-step
 function updateStLvlStart!(dis_mod::anyModel, firstScr_df::DataFrame)
 
-    newLvl_dic = Dict((x.R_dis, x.Te) => -x.value for x in eachrow(firstScr_df))
+    newLvl_dic = Dict((x.R_dis, x.Te) => x.value for x in eachrow(firstScr_df))
 
     for tSym in keys(dis_mod.parts.tech)
 

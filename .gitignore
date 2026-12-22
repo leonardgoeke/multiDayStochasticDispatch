@@ -2,12 +2,12 @@
 .claude/
 .vscode/
 
-# model outputs and input time-series data, kept local
+# model outputs, kept local
 results/*
 !results/.gitkeep
-tsData/**
-!tsData/**/
-!tsData/**/.gitkeep
+
+# synthetic data generator (code, fitted models and python environment), kept local
+pyDatsaGenerator/
 
 # exceeds GitHub's limit of 100 MB per file
 preprocessing/data/gridData/elec_s_1024_ec.nc
