@@ -1,46 +1,35 @@
-using CSV, DataFrames
+using CSV, DataFrames, Dates, Parquet2
 
-tsDir_str = "C:/Users/lgoeke/OneDrive - ETH Zurich/TheModel - Documentation/input_daten/timeSeries/database/pecd_v3.1/"
+# ! convert historical PECD planning actuals to planning time-series (run from repository root)
+# source has hourly demand in MW and onshore wind and pv capacity factors per country, leap days are omitted
 
-relCtr_str = ["CH","DE","FR"]
-relYear_arr = string.(collect(1982:2016))
-allFile_arr = filter(x -> any(occursin.(relYear_arr, x)), readdir(tsDir_str))
+inFile_str = "preprocessing/data/timeSeries/planning_actuals_full_history.parquet"
+outDir_str = "modelData/planning/timeSeries"
+relCtr_arr = ["CH", "DE", "FR"]
+relYear_arr = collect(1982:2016) # common period of all three variables
 
+act_df = DataFrame(Parquet2.Dataset(inFile_str); copycols = true)
+act_df[!,:year] = year.(act_df[!,:valid_time])
+filter!(x -> x.country in relCtr_arr && x.year in relYear_arr, act_df)
 
-# convert demand time-series
-for fDem in filter(x -> occursin("demand", x) && occursin("country", x), allFile_arr)
-    fDem_df = rename(CSV.read(joinpath(tsDir_str, fDem), DataFrame), :country => :region_1, :hour => :timestep_4)
-    
-    fDem_df[!, :parameter] .= "dem"
-    fDem_df[!, :carrier_1] .= "electricity"
-    fDem_df[!, :timestep_4] .= map(x -> string("h",lpad(x, 4, "0")), fDem_df[!, :timestep_4])
+for y in relYear_arr
 
-    filter!(x -> any(occursin.(relCtr_str, x.region_1)), fDem_df)
+	y_df = sort(filter(x -> x.year == y, act_df), [:country, :valid_time])
 
-    y_str = split(split(fDem, "_")[end], ".")[1]
-    fDem_df[!, :scenario] .= "scr" * y_str
+	# check for complete years without missing values
+	if any(nrow.(collect(groupby(y_df, :country))) .!= 8760) error("year $(y) does not have 8760 hours for every country") end
+	if any(ismissing, Matrix(y_df[!,[:demand_mw, :onshore_wind_cf, :solar_pv_cf]])) error("missing values in year $(y)") end
 
-    CSV.write("modelData/planning/timeSeries/par_demand_3ctr_" * y_str * ".csv", select(fDem_df, [:region_1, :carrier_1, :timestep_4, :scenario, :parameter, :value]))
-end
+	# hour of year per country
+	transform!(groupby(y_df, :country), :valid_time => (x -> string.("h", lpad.(1:length(x), 4, "0"))) => :timestep_4)
 
-# convert renewable time-series
-for fRe in filter(x -> any(occursin.(["solarAva","windOnshore"], x)) && occursin("cluster", x), allFile_arr)
-    println(fRe)
+	# write demand in GW
+	dem_df = DataFrame(region_1 = y_df[!,:country], carrier_1 = "electricity", timestep_4 = y_df[!,:timestep_4], scenario = "scr$(y)", parameter = "dem", value = y_df[!,:demand_mw] ./ 1000)
+	CSV.write("$(outDir_str)/par_demand_3ctr_$(y).csv", dem_df)
 
-    reCase_str = occursin("solarAva", fRe) ? "pv" : "wind"
-
-    fRe_df = rename(CSV.read(joinpath(tsDir_str, fRe), DataFrame), :cluster => :region_1, :hour => :timestep_4)
-    fRe_df[!,:region_1] .= map(x -> x[3:end], fRe_df[!, :region_1])
-
-    filter!(x -> any(occursin.(relCtr_str, x.region_1)), fRe_df)
-    fRe_df = combine(x-> (timestep_4 = x.timestep_4[1], value = sum(x.value)/length(x.value)), groupby(fRe_df, [:region_1, :timestep_4]))
-
-    fRe_df[!, :parameter] .= "avaConv"
-    fRe_df[!, :technology_1] .= reCase_str
-    fRe_df[!, :timestep_4] .= map(x -> string("h",lpad(x, 4, "0")), fRe_df[!, :timestep_4])
-
-    y_str = split(split(fRe, "_")[end], ".")[1]
-    fRe_df[!, :scenario] .= "scr" * y_str
-
-    CSV.write("modelData/planning/timeSeries/par_" * reCase_str * "_3ctr_" * y_str * ".csv", select(fRe_df, [:region_1, :technology_1, :timestep_4, :scenario, :parameter, :value]))
+	# write capacity factors of renewables
+	for (col, te) in ((:onshore_wind_cf, "wind"), (:solar_pv_cf, "pv"))
+		re_df = DataFrame(region_1 = y_df[!,:country], technology_1 = te, timestep_4 = y_df[!,:timestep_4], scenario = "scr$(y)", parameter = "avaConv", value = y_df[!,col])
+		CSV.write("$(outDir_str)/par_$(te)_3ctr_$(y).csv", re_df)
+	end
 end

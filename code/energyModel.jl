@@ -8,6 +8,8 @@ function runPlanning()
         rm("intermediate/" * d, recursive = true)
     end
     if isdir(pfStDir_str) rm(pfStDir_str, recursive = true) end
+    # diffusion model is trained on residual demand of the planned capacities
+    if isfile("intermediate/diffusion/diffusion_" * plan_str * ".jls") rm("intermediate/diffusion/diffusion_" * plan_str * ".jls") end
 
     # relevant directories
     inDir_arr = ["modelData/basis", "modelData/eeShare/" * eeShare, "modelData/scenarios/20scr", "modelData/planning", "modelData/spatialScope/3Ctr", "modelData/" * grid]
@@ -49,7 +51,8 @@ function runPlanning()
             # write dual values
             cns_df = anyM.parts.tech[tSym].cns[:stBal]
             cns_df[!,:dual] = map(x -> abs(dual(x)) / anyM.options.scaFac.obj * getScaFac(x, anyM.options.scaFac.dispSt, "stLvl"), cns_df[!,:cns])
-            append!(allCns_df, select(cns_df, Not([:cns])))
+            # dual is already corrected for constraint scaling via the stLvl coefficient, so the scaling factor column of AnyMOD is not needed
+            append!(allCns_df, select(cns_df, propertynames(allCns_df)))
             # write levels
             var_df = anyM.parts.tech[tSym].var[:stLvl]
             var_df[!,:value] = map(x -> value(x), var_df[!,:var]) # WARNING: positive levels, requires newest AnyMOD version (see warning in mainScript.jl)

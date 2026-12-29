@@ -4,12 +4,13 @@ ENV["JULIA_CONDAPKG_BACKEND"] = "Null"
 ENV["JULIA_PYTHONCALL_EXE"]   = synthPkgDir_str * "/.venv/Scripts/python.exe"
 
 using AnyMOD, Gurobi, PythonCall
-using DataFrames, CSV, Random, Plots, Statistics, Dates, LinearAlgebra
-using Clustering, Distances, MultivariateStats
+using DataFrames, CSV, Flux, Random, Plots, Statistics, Dates, LinearAlgebra
+using Clustering, Distances, MultivariateStats, Serialization
 import AnyMOD.getAncestors, AnyMOD.lookupTupleTree, AnyMOD.lookupString, AnyMOD.addLossesExc
 
 include("code/objects.jl")
 include("code/forecastData.jl")
+include("code/diffusionModel.jl")
 include("code/synthData.jl")
 include("code/energyModel.jl")
 include("code/rollingHorizon.jl")
@@ -54,7 +55,12 @@ global stochStructLock      = ReentrantLock()
 # synthetic daily generator
 global synthMod_str   = "M1b" # M1b for sensitivity runs, W2 for scarcity stress
 global synthSeed_int  = 42
-global synthPrfYr_arr = collect(1982:2016) # historic years of hourly profiles, cycled over synthetic years
+global detFrc_sym     = :dailyMean # deterministic forecast, :random draws one member, :dailyMean downscales the mean of the members' daily levels
+
+# diffusion model for hourly profiles, trained once per planning result and saved in intermediate/diffusion
+global difIter_int    = 17500 # training iterations
+global difMargin_fl   = 0.1 # margin of normalization interval beyond historic extremes, relative to their range
+global difSampling_fl = 0.025 # share of the 1000 diffusion steps used for sampling
 
 mkpath("results")
 
@@ -68,6 +74,7 @@ end
 # perfect foresight data and ensemble forecasts per node, latest forecast issued on or before the node's first day
 global start_date = Date(2010, 1, 1)
 global pfData_arr, nodeFrc_arr = readSynthData(start_date)
+analyseSynthData(pfData_arr)
 
 # build deterministic and stochastic forecasts for rolling horizon
 frcNodes_int = length(pfData_arr) - lvlMax_int
@@ -76,7 +83,6 @@ nodeDate_arr = [shiftDate(start_date, (i - 1) * daysPerNode_int) for i in 1:frcN
 global detData_arr   = Vector{Dict{Int, nodeData}}(undef, frcNodes_int)
 global stochData_dic = Dict(s => Vector{Dict{Int, nodeData}}(undef, frcNodes_int) for s in setups_dic[:stoch])
 global stochTree_dic = Dict(s => Vector{Vector{Tuple}}(undef, frcNodes_int) for s in setups_dic[:stoch])
-sprSklNode_arr       = Vector{Vector{Tuple{Int,Int, Vector{Float32}, Vector{Float32}}}}(undef, frcNodes_int)
 
 blasThreads_int = BLAS.get_num_threads()
 Threads.nthreads() > 1 && BLAS.set_num_threads(1)
@@ -88,19 +94,14 @@ Threads.@threads for i in 1:frcNodes_int
     println("node $(i) of $(frcNodes_int) $((d,y)) on thread $(Threads.threadid())")
 
     # deterministic and all stochastic forecasts for this node from the ensemble forecasts, rooted at the realized node
-    det_nd, sprSkl_arr, stochRes_dic = compileEnsForecasts(d, i, pfData_arr[i], nodeDate_arr[i], nodeFrc_arr[i])
-    detData_arr[i]    = det_nd
-    sprSklNode_arr[i] = sprSkl_arr
+    det_nd, stochRes_dic = compileEnsForecasts(pfData_arr[i], nodeDate_arr[i], nodeFrc_arr[i])
+    detData_arr[i] = det_nd
     for s in setups_dic[:stoch]
         stochData_dic[s][i], stochTree_dic[s][i] = stochRes_dic[s]
     end
 end
 
 BLAS.set_num_threads(blasThreads_int)
-trackSprSkl_arr = reduce(vcat, sprSklNode_arr; init = Tuple{Int,Int, Vector{Float32}, Vector{Float32}}[])
-
-# ensemble calibration check: spread vs error of the ensemble mean
-plotSpreadSkill(trackSprSkl_arr, size(nodeFrc_arr[1].data, 3), run_str)
 
 # ! deterministic simulation on pre-generated forecast data
 for l in setups_dic[:det]
