@@ -1,0 +1,5 @@
+# Research scope
+
+Both candidates are category B, restricted daily sensitivity use. These are synthetic scenarios. They are not ECMWF observations or archived forecasts. The offline generator samples forecasts conditional on synthetic truth and correlated errors. A causal operational information model has not been established. Keep verification and future actuals outside the decision interface.
+
+Training used 2006–2011, development 2012–2013. Prior evaluations examined 2014–2016. The long PECD comparison concerns realizations only. Paired EC46 overlap begins in 2006 and ends in 2016 for demand and 2019 for renewables. Calibration, dependence, rare events and evolving information remain imperfect. M1b produced 1.39 simultaneous renewable-shortage days per year versus 1.26 historically. W2 produced 3.39. Treat W2 as a scarcity sensitivity. The figures show annual-block uncertainty and diagnostic deficits under fixed 2025 capacities. No storage outcomes, hourly adaptation or quantitative 80-year value claims have been validated.
